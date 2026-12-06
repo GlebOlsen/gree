@@ -2,7 +2,11 @@
 
 Draws a directory as a graph that fits your terminal: root in the middle, folders branching out to both sides.
 
-![gree showcase](assets/gree_showcase.png)
+![gree on a small folder](assets/gree_showcase_small.png)
+
+A bigger folder:
+
+![gree on a big folder](assets/gree_showcase.png)
 
 ## Install
 
