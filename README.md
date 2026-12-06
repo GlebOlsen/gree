@@ -1,3 +1,41 @@
-# A directory graphing tool
+# gree
+
+Draws a directory as a graph that fits your terminal: root in the middle, folders branching out to both sides.
 
 ![gree showcase](assets/gree_showcase.png)
+
+## Install
+
+Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/GlebOlsen/gree/main/install.sh | sh
+```
+
+Installs to `~/.local/bin` (override with `GREE_DIR`).
+
+macOS and Windows: download the binary from [releases](https://github.com/GlebOlsen/gree/releases).
+
+From source (needs [Nim](https://nim-lang.org)):
+
+```sh
+nim c -d:release gree.nim
+```
+
+## Usage
+
+```sh
+gree [flags] [dir]
+```
+
+| Flag | Effect |
+|------|--------|
+| `-l` `-r` | root on the left or right instead of the middle |
+| `-t` `-b` | folders align to their first or last child |
+| `-d` `-dd` | dense layout, `-dd` also packs files on shared rows |
+| `-a` | include dotfiles |
+| `-p` | plain, no emoji |
+| `-u` | unlimited height, for piping into `less` |
+| `-L n` | scan `n` levels deep (default 8) |
+
+`gree -h` lists everything.

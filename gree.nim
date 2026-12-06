@@ -1,14 +1,38 @@
 import std/[os, terminal, strutils, sequtils, algorithm, unicode, math]
 
+type FileKind = enum fkOther, fkDir, fkPipe, fkSocket, fkDevice, fkExec
+
+# Linux and macOS
 when defined(posix):
   import std/posix
   proc wcwidth(c: cint): cint {.importc, header: "<wchar.h>".}
   discard setlocale(LC_CTYPE, "")
 
+  proc runeWidth(r: Rune): int = max(wcwidth(r.cint).int, 0)
+
+  proc isBroken(path: string): bool =
+    var info: Stat
+    stat(path.cstring, info) != 0
+
+  proc fileKind(path: string, follow: bool): FileKind =
+    var info: Stat
+    if (if follow: stat(path.cstring, info) else: lstat(path.cstring, info)) != 0: return
+    let mode = info.st_mode
+    if S_ISDIR(mode): fkDir
+    elif S_ISFIFO(mode): fkPipe
+    elif S_ISSOCK(mode): fkSocket
+    elif S_ISBLK(mode) or S_ISCHR(mode): fkDevice
+    elif S_ISREG(mode) and (mode and Mode(S_IXUSR or S_IXGRP or S_IXOTH)) != 0: fkExec
+    else: fkOther
+
+# Windows
+else:
+  proc runeWidth(r: Rune): int = 1
+  proc isBroken(path: string): bool = not fileExists(path) and not dirExists(path)
+  proc fileKind(path: string, follow: bool): FileKind = fkOther
+
 proc cellWidth(r: Rune): int =
-  if r.int < 128: return 1
-  when defined(posix): result = max(wcwidth(r.cint).int, 0)
-  else: result = 1
+  if r.int < 128: 1 else: r.runeWidth
 
 proc cellWidth(s: string): int =
   for r in s.runes: result += r.cellWidth
@@ -77,11 +101,7 @@ proc load(n: Node) =
         c.isLink = true
         try: c.link = clean(expandSymlink(p))
         except OSError: c.link = "?"
-        when defined(posix):
-          var info: Stat
-          c.broken = stat(p.cstring, info) != 0
-        else:
-          c.broken = not fileExists(p) and not dirExists(p)
+        c.broken = isBroken(p)
       if not c.isDir: inc seen
       elif c.depth < maxDepth: inc pending
       n.children.add c
@@ -278,16 +298,13 @@ proc cells(s, code: string): seq[string] =
 
 proc typeColor(path: string, follow: bool): string =
   if not color: return ""
-  when defined(posix):
-    var info: Stat
-    if (if follow: stat(path.cstring, info) else: lstat(path.cstring, info)) == 0:
-      let mode = info.st_mode
-      if S_ISDIR(mode): return DirColor
-      if S_ISFIFO(mode): return PipeColor
-      if S_ISSOCK(mode): return SocketColor
-      if S_ISBLK(mode) or S_ISCHR(mode): return DeviceColor
-      if S_ISREG(mode) and (mode and Mode(S_IXUSR or S_IXGRP or S_IXOTH)) != 0: return ExecColor
-  ""
+  case fileKind(path, follow)
+  of fkDir: DirColor
+  of fkPipe: PipeColor
+  of fkSocket: SocketColor
+  of fkDevice: DeviceColor
+  of fkExec: ExecColor
+  of fkOther: ""
 
 proc leafCells(n: Node, dir: int): seq[string] =
   if not n.isLink:
