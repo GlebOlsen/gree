@@ -371,20 +371,20 @@ proc draw(n: Node, dir: int) =
   let y0 = min(rows[0], n.y); let y1 = max(rows[^1], n.y)
   let cx = if dir > 0: n.kids[0].x0 - 2 else: n.kids[0].x1 + 1
   let (first, last, branch, stem) =
-    if dir > 0: ("┌", "└", "├", "┤") else: ("┐", "┘", "┤", "├")
-  for y in y0 .. y1: put(cx, y, "│")
+    if dir > 0: ("┏", "┗", "┣", "┫") else: ("┓", "┛", "┫", "┣")
+  for y in y0 .. y1: put(cx, y, "┃")
   for y in rows: put(cx, y, branch)
   put(cx, y0, first); put(cx, y1, last)
   let joins = n.y in rows
-  put(cx, n.y, if y0 == y1: "─"
-               elif n.y == y0: (if joins: "┬" elif dir > 0: "┐" else: "┌")
-               elif n.y == y1: (if joins: "┴" elif dir > 0: "┘" else: "└")
-               elif joins: "┼"
+  put(cx, n.y, if y0 == y1: "━"
+               elif n.y == y0: (if joins: "┳" elif dir > 0: "┓" else: "┏")
+               elif n.y == y1: (if joins: "┻" elif dir > 0: "┛" else: "┗")
+               elif joins: "╋"
                else: stem)
   let (sx0, sx1) = if dir > 0: (n.x1, cx - 1) else: (cx + 1, n.x0 - 1)
-  for x in sx0 .. sx1: put(x, n.y, "─")
+  for x in sx0 .. sx1: put(x, n.y, "━")
   for c in n.kids:
-    put(cx + dir, c.y, "─")
+    put(cx + dir, c.y, "━")
     c.putLabel(dir)
     c.draw(dir)
 
