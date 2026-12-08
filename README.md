@@ -38,7 +38,10 @@ gree [flags] [dir]
 | `-t` `-b` | folders align to their first or last child |
 | `-d` `-dd` | dense layout, `-dd` also packs files on shared rows |
 | `-a` | include dotfiles |
+| `-D` | folders only |
 | `-p` | plain, no emoji |
+| `-B` | bold, thicker branch lines |
+| `-c` `-C` | force color or turn it off (`NO_COLOR` is honored) |
 | `-u` | unlimited height, for piping into `less` |
 | `-L n` | scan `n` levels deep (default 8) |
 

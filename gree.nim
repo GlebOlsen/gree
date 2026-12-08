@@ -64,11 +64,13 @@ var fill = false
 var dense = 0
 var showHidden = false
 var plain = false
+var bold = false
+var dirsOnly = false
 var all = false
 var unlimited = false
 var showInfo = true
 var lines = 0
-var color = stdout.isatty
+var color = stdout.isatty and not existsEnv("NO_COLOR")
 
 proc clean(s: string): string =
   if s.allCharsInSet({' ' .. '~'}): return s
@@ -94,6 +96,7 @@ proc load(n: Node) =
     for kind, p in walkDir(n.path, checkDir = true):
       let name = p.extractFilename
       if name[0] == '.' and not all: continue
+      if dirsOnly and kind in {pcFile, pcLinkToFile}: (n.cut = true; continue)
       if deep: (n.cut = true; break)
       let c = Node(name: clean(name), path: p, isDir: kind == pcDir,
                    total: ord(kind != pcDir), depth: n.depth + 1)
@@ -102,8 +105,8 @@ proc load(n: Node) =
         try: c.link = clean(expandSymlink(p))
         except OSError: c.link = "?"
         c.broken = isBroken(p)
-      if not c.isDir: inc seen
-      elif c.depth < maxDepth: inc pending
+      if not c.isDir or dirsOnly: inc seen
+      if c.isDir and c.depth < maxDepth: inc pending
       n.children.add c
   except OSError:
     n.denied = true
@@ -113,7 +116,7 @@ proc load(n: Node) =
 proc loadAll(n: Node) =
   n.load
   for c in n.children: c.loadAll
-  if n.isDir: n.total = n.children.mapIt(it.total).sum
+  if n.isDir: n.total = n.children.mapIt(it.total).sum + ord(dirsOnly)
 
 proc reach(n: Node, cap: int): int =
   if cap <= 0: return 0
@@ -129,7 +132,7 @@ proc kids(n: Node): seq[Node] =
 proc hidden(n: Node): int =
   if not showHidden or not n.isDir: return 0
   if n.depth == 0: return rootHidden
-  max(n.total - n.kids.mapIt(it.total).sum, 0)
+  max(n.total - ord(dirsOnly) - n.kids.mapIt(it.total).sum, 0)
 
 const
   DirColor = ansiStyleCode(styleBright) & ansiForegroundColorCode(fgBlue)
@@ -172,6 +175,10 @@ proc shownLeaves(n: Node): int =
   for p in (if n.parts.len > 0: n.parts else: @[n]):
     if x < hi and x + p.width > lo: inc result
     x += p.width + 2
+
+proc shownNodes(n: Node): int =
+  for c in n.kids:
+    if c.more == 0: result += max(c.parts.len, 1) + c.shownNodes
 
 proc height(n: Node): int =
   max(n.kids.mapIt(it.height).sum, 1)
@@ -370,26 +377,29 @@ proc draw(n: Node, dir: int) =
   let rows = n.kids.mapIt(it.y)
   let y0 = min(rows[0], n.y); let y1 = max(rows[^1], n.y)
   let cx = if dir > 0: n.kids[0].x0 - 2 else: n.kids[0].x1 + 1
+  let g = if bold: ["┃", "━", "┏", "┗", "┓", "┛", "┣", "┫", "┳", "┻", "╋"]
+          else: ["│", "─", "┌", "└", "┐", "┘", "├", "┤", "┬", "┴", "┼"]
+  let (vert, horiz, cross) = (g[0], g[1], g[10])
   let (first, last, branch, stem) =
-    if dir > 0: ("┏", "┗", "┣", "┫") else: ("┓", "┛", "┫", "┣")
-  for y in y0 .. y1: put(cx, y, "┃")
+    if dir > 0: (g[2], g[3], g[6], g[7]) else: (g[4], g[5], g[7], g[6])
+  for y in y0 .. y1: put(cx, y, vert)
   for y in rows: put(cx, y, branch)
   put(cx, y0, first); put(cx, y1, last)
   let joins = n.y in rows
-  put(cx, n.y, if y0 == y1: "━"
-               elif n.y == y0: (if joins: "┳" elif dir > 0: "┓" else: "┏")
-               elif n.y == y1: (if joins: "┻" elif dir > 0: "┛" else: "┗")
-               elif joins: "╋"
+  put(cx, n.y, if y0 == y1: horiz
+               elif n.y == y0: (if joins: g[8] elif dir > 0: g[4] else: g[2])
+               elif n.y == y1: (if joins: g[9] elif dir > 0: g[5] else: g[3])
+               elif joins: cross
                else: stem)
   let (sx0, sx1) = if dir > 0: (n.x1, cx - 1) else: (cx + 1, n.x0 - 1)
-  for x in sx0 .. sx1: put(x, n.y, "━")
+  for x in sx0 .. sx1: put(x, n.y, horiz)
   for c in n.kids:
-    put(cx + dir, c.y, "━")
+    put(cx + dir, c.y, horiz)
     c.putLabel(dir)
     c.draw(dir)
 
 proc usage() =
-  echo """Usage: gree [-l | -r] [-t | -b] [-f] [-d | -dd] [-n] [-p] [-a] [-u] [-i] [-c] [-H rows] [-L level] [dir]
+  echo """Usage: gree [-l | -r] [-t | -b] [-f] [-d | -dd] [-n] [-p] [-B] [-a] [-D] [-u] [-i] [-c | -C] [-H rows] [-L level] [dir]
 
 Position
   -l  root on the left, branches grow right
@@ -405,10 +415,13 @@ Display
   -n  show +N after each folder for the number of files under it that are not displayed
   -p  plain: no folder emoji, folders are told apart by color, or end with / without color
       (a folder that cannot be read is red, or ends with ! without color)
+  -B  bold: thicker branch lines
   -a  include hidden entries (names starting with a dot)
+  -D  folders only: no files, and -n and the info line count folders instead
   -u  unlimited height: show everything the width allows, for piping into less or a file
       (no width limit when there is no terminal)
   -c  color even when the output is not a terminal, e.g. for less -R (default: auto)
+  -C  no color, also when the NO_COLOR environment variable is set
   -i  no info line at the bottom, which frees one more row for the tree
   -H  height: number of output lines including the info line, at least 2 (1 with -i)
   -L  levels: how many folder levels deep to scan (default 8)
@@ -442,10 +455,13 @@ proc parseArgs(): (int, string) =
         of 'f': fill = true
         of 'n': showHidden = true
         of 'p': plain = true
+        of 'B': bold = true
         of 'a': all = true
+        of 'D': dirsOnly = true
         of 'u': unlimited = true
         of 'i': showInfo = false
         of 'c': color = true
+        of 'C': color = false
         of 'd': inc dense; Gap = 2
         of 'h': usage()
         else:
@@ -493,7 +509,7 @@ proc main() =
     for (s, _) in sides:
       if dense > 1: s.pack(-rootLen)
       if s.children.len > rows: s.trim(rows - 1 + ord(showHidden))
-    rootHidden = tree.total - sides.mapIt(it[0].children.mapIt(it.total).sum).sum
+    rootHidden = tree.total - ord(dirsOnly) - sides.mapIt(it[0].children.mapIt(it.total).sum).sum
   for (s, _) in sides: s.openToFit(rows, if wide: int.high div 4 else: budget)
   if wide:
     let need = sides.mapIt(it[0].extent(it[0].colWidths)).max
@@ -524,8 +540,8 @@ proc main() =
     let cut = if wide: toSeq(used[0] .. used[^1]).mapIt(grid[it].indent).min else: 0
     for y in used[0] .. used[^1]: echo grid[y][cut .. ^1].join("").strip(leading = false)
   if showInfo:
-    let shown = sides.mapIt(it[0].shownLeaves).sum
+    let shown = sides.mapIt(if dirsOnly: it[0].shownNodes else: it[0].shownLeaves).sum
     let (dim, reset) = if color: (ansiStyleCode(styleDim), ansiResetCode) else: ("", "")
-    echo dim, shown, " of ", seen, (if pending > 0: "+" else: ""), " files shown", reset
+    echo dim, shown, " of ", seen, (if pending > 0: "+" else: ""), (if dirsOnly: " folders shown" else: " files shown"), reset
 
 main()
