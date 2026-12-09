@@ -72,6 +72,7 @@ var bold = false
 var dirsOnly = false
 var icons = false
 var dotfiles = false
+var excludes: seq[string]
 var unlimited = false
 var showInfo = true
 var heightArg = 0
@@ -88,6 +89,21 @@ proc fail(msg: varargs[string, `$`]) =
   stderr.writeLine "gree: " & msg.join("")
   quit(1)
 
+proc glob(pat, s: string): bool =
+  var p, i, mark = 0
+  var star = -1
+  while i < s.len:
+    if p < pat.len and pat[p] == '*': (star = p; mark = i; inc p)
+    elif p < pat.len and pat[p] == '?': (inc p; i += s.runeLenAt(i))
+    elif p < pat.len and pat[p] == s[i]: (inc p; inc i)
+    elif star >= 0: (p = star + 1; mark += s.runeLenAt(mark); i = mark)
+    else: return false
+  while p < pat.len and pat[p] == '*': inc p
+  p == pat.len
+
+proc skipped(name: string): bool =
+  (name[0] == '.' and not dotfiles) or excludes.anyIt(glob(it, name))
+
 proc dirsFirst(a, b: Node): int =
   if a.isDir != b.isDir: return (if a.isDir: -1 else: 1)
   result = cmpIgnoreCase(a.name, b.name)
@@ -101,7 +117,7 @@ proc load(n: Node) =
   try:
     for kind, p in walkDir(n.path, checkDir = true):
       let name = p.extractFilename
-      if name[0] == '.' and not dotfiles: continue
+      if name.skipped: continue
       if dirsOnly and kind in {pcFile, pcLinkToFile}: (n.cut = true; continue)
       if deep:
         n.cut = true
@@ -496,39 +512,35 @@ proc draw(n: Node, dir: int) =
     c.draw(dir)
 
 proc usage() =
-  echo """Usage: gree [-l | -r] [-t | -b] [-f] [-d | -dd] [-n] [-p] [-I] [-B] [-a] [-D] [-u] [-i] [-c | -C] [-H rows] [-L level] [dir]
+  echo """Usage: gree [options] [dir]
 
-Position
-  -l  root on the left, branches grow right
-  -r  root on the right, branches grow left
-  -t  top-aligned: each folder sits on its first child's row (default: middle)
-  -b  bottom-aligned: each folder sits on its last child's row
+Layout
+  -l | -r   root on the left or right (default: centered)
+  -t | -b   folders align with their first or last child (default: middle)
+  -d        dense: children start right after their parent, not in columns
+  -dd       also packs sibling files on shared rows
+  -f        always fill the terminal height, also with -H
+  -H ROWS   height in rows, including the info line
+  -u        unlimited height, for piping into less or a file
 
-Display
-  -f  fill the whole terminal height, centering the tree, instead of only the rows it needs
-  -d  dense: children start right after their parent instead of in aligned columns,
-      which shows more of the tree at the cost of the tidy look
-  -dd also packs sibling files side by side on shared rows
-  -n  show +N after each folder for the number of files under it that are not displayed
-  -p  plain: no folder emoji, folders are told apart by color, or end with / without color
-      (a folder that cannot be read is red, or ends with ! without color)
-  -I  icons: a monochrome glyph per file type instead of the folder emoji (needs a Nerd Font)
-  -B  bold: thicker branch lines
-  -a  include hidden entries (names starting with a dot)
-  -D  folders only: no files, and -n and the info line count folders instead
-  -u  unlimited height: show everything the width allows, for piping into less or a file
-      (no width limit when there is no terminal)
-  -c  color even when the output is not a terminal, e.g. for less -R (default: auto)
-  -C  no color, also when the NO_COLOR environment variable is set
-  -i  no info line at the bottom, which frees one more row for the tree
-  -H  height: number of output lines including the info line, at least 2 (1 with -i)
-  -L  levels: how many folder levels deep to scan (default 8)
+Entries
+  -a        include hidden entries (dotfiles)
+  -D        folders only
+  -L N      folder levels to scan (default 8)
+  -x PAT    exclude names at any depth; * and ? are wildcards; repeatable,
+            comma-separated: -x .git,node_modules -x '*.o'
+  -n        +N after a folder: files under it that are not shown
 
-Flags combine, e.g. -tl gives a tree-like layout from the top-left corner.
-When flags contradict (-l -r, -t -b, -c -C, -p -I, -u -H), the last one wins.
-When dir holds nothing but one folder, that folder becomes the root and dir is drawn
-under it (above it with -b).
-  -h, --help  show this help"""
+Style
+  -p | -I   plain, no folder emoji | file-type icons (needs a Nerd Font)
+  -B        thicker lines
+  -c | -C   color always | never (default: auto)
+  -i        no info line
+  -h        this help (also --help)
+
+Flags combine (-tl). When flags contradict, the last one wins.
+If dir holds nothing but one folder, that folder becomes the root and dir
+is drawn under it (above it with -b)."""
   quit(0)
 
 proc parseArgs(): (int, string) =
@@ -549,8 +561,12 @@ proc parseArgs(): (int, string) =
     else:
       for j in 1 ..< a.len:
         let ch = a[j]
-        if ch in {'H', 'L'}:
+        if ch in {'H', 'L', 'x'}:
           let v = if j + 1 < a.len: a[j + 1 .. ^1] else: (if i < args.len: (inc i; args[i - 1]) else: "")
+          if ch == 'x':
+            if v.len == 0: fail "-x needs a pattern"
+            excludes.add v.split(',').filterIt(it.len > 0)
+            break
           let num = try: v.parseInt except ValueError: 0
           if num < 1: fail "-", ch, " needs a number"
           if ch == 'H': (heightArg = num; unlimited = false) else: maxDepth = num
@@ -579,7 +595,7 @@ proc parseArgs(): (int, string) =
 proc visible(path: string, cap: int): seq[(PathComponent, string)] =
   try:
     for kind, p in walkDir(path, checkDir = true):
-      if p.extractFilename[0] == '.' and not dotfiles: continue
+      if p.extractFilename.skipped: continue
       if dirsOnly and kind in {pcFile, pcLinkToFile}: continue
       result.add (kind, p)
       if result.len == cap: break

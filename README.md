@@ -39,6 +39,7 @@ gree [flags] [dir]
 | `-d` `-dd` | dense layout, `-dd` also packs files on shared rows |
 | `-a` | include dotfiles |
 | `-D` | folders only |
+| `-x pat` | exclude names at any depth, e.g. `-x .git,node_modules` or `-x '*.o'` (`*` and `?` are wildcards) |
 | `-p` | plain, no emoji |
 | `-I` | file type icons (needs a [Nerd Font](https://www.nerdfonts.com)) |
 | `-B` | bold, thicker branch lines |
