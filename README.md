@@ -40,6 +40,7 @@ gree [flags] [dir]
 | `-a` | include dotfiles |
 | `-D` | folders only |
 | `-p` | plain, no emoji |
+| `-I` | file type icons (needs a [Nerd Font](https://www.nerdfonts.com)) |
 | `-B` | bold, thicker branch lines |
 | `-c` `-C` | force color or turn it off (`NO_COLOR` is honored) |
 | `-u` | unlimited height, for piping into `less` |

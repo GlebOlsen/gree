@@ -8,7 +8,9 @@ when defined(posix):
   proc wcwidth(c: cint): cint {.importc, header: "<wchar.h>".}
   discard setlocale(LC_CTYPE, "")
 
-  proc runeWidth(r: Rune): int = max(wcwidth(r.cint).int, 0)
+  proc runeWidth(r: Rune): int =
+    let w = wcwidth(r.cint).int
+    if w < 0: 1 else: w
 
   proc isBroken(path: string): bool =
     var info: Stat
@@ -47,35 +49,39 @@ type
     parts: seq[Node]
     more: int
     total: int
-    open, loaded, packed: bool
-    depth, px: int
+    open, loaded, packed, bare: bool
+    depth, px, cw: int
     y, x0, x1: int
 
 var maxDepth = 8
 var budget = 0
 var seen = 0
 var pending = 1
-var rootHidden = 0
-var Gap = 3
+var partial = false
+var rootUncounted = 0
+var gap = 3
 var W, H: int
 var grid: seq[seq[string]]
+var yOff = 0
 var valign = 0
 var fill = false
 var dense = 0
-var showHidden = false
+var showCounts = false
 var plain = false
 var bold = false
 var dirsOnly = false
-var all = false
+var icons = false
+var dotfiles = false
 var unlimited = false
 var showInfo = true
-var lines = 0
-var color = stdout.isatty and not existsEnv("NO_COLOR")
+var heightArg = 0
+var color = stdout.isatty and getEnv("NO_COLOR").len == 0
 
 proc clean(s: string): string =
   if s.allCharsInSet({' ' .. '~'}): return s
   for r in s.runes:
-    if r.int < 0x20 or r.int in 0x7f .. 0x9f: result.add '?'
+    if r.int < 0x20 or r.int in 0x7f .. 0x9f or r.int in 0x200b .. 0x200f or
+       r.int in 0x202a .. 0x202e or r.int in 0x2066 .. 0x2069: result.add '?'
     else: result.add $r
 
 proc fail(msg: varargs[string, `$`]) =
@@ -95,9 +101,12 @@ proc load(n: Node) =
   try:
     for kind, p in walkDir(n.path, checkDir = true):
       let name = p.extractFilename
-      if name[0] == '.' and not all: continue
+      if name[0] == '.' and not dotfiles: continue
       if dirsOnly and kind in {pcFile, pcLinkToFile}: (n.cut = true; continue)
-      if deep: (n.cut = true; break)
+      if deep:
+        n.cut = true
+        partial = true
+        break
       let c = Node(name: clean(name), path: p, isDir: kind == pcDir,
                    total: ord(kind != pcDir), depth: n.depth + 1)
       if kind in {pcLinkToDir, pcLinkToFile}:
@@ -110,6 +119,7 @@ proc load(n: Node) =
       n.children.add c
   except OSError:
     n.denied = true
+    partial = true
     return
   n.children.sort(dirsFirst)
 
@@ -129,9 +139,9 @@ proc reach(n: Node, cap: int): int =
 proc kids(n: Node): seq[Node] =
   if n.open: n.children else: @[]
 
-proc hidden(n: Node): int =
-  if not showHidden or not n.isDir: return 0
-  if n.depth == 0: return rootHidden
+proc uncounted(n: Node): int =
+  if not showCounts or not n.isDir: return 0
+  if n.depth == 0: return rootUncounted
   max(n.total - ord(dirsOnly) - n.kids.mapIt(it.total).sum, 0)
 
 const
@@ -145,47 +155,50 @@ const
   NumColor = ansiForegroundColorCode(fgYellow, bright = true)
 
 proc tag(n: Node, dir: int): string =
-  let hidden = n.hidden
-  if hidden > 0: (if dir > 0: "+" & $hidden else: $hidden & "+") else: ""
+  let count = n.uncounted
+  if count > 0: (if dir > 0: "+" & $count else: $count & "+") else: ""
 
 proc dirName(n: Node): string =
   if plain and not color and not n.name.endsWith('/'): n.name & (if n.denied: "!" else: "/") else: n.name
 
 proc label(n: Node): string =
   if n.more > 0: return "+" & $n.more & " more"
-  if n.isLink: return n.name & (if plain: "->" else: "→") & n.link
-  if not n.isDir: return n.name
+  let pad = if icons and n.parts.len == 0: "  " else: ""
+  if n.isLink: return pad & n.name & (if plain: "->" else: "→") & n.link
+  if not n.isDir: return pad & n.name
   result = n.dirName
   let text = n.tag(1)
   if text.len > 0: result &= " " & text
-  if not plain: result &= "  "
+  if (icons or not plain) and not n.bare: result &= "  "
 
-proc width(n: Node): int = n.label.cellWidth
+proc width(n: Node): int =
+  if n.isDir: return n.label.cellWidth
+  if n.cw == 0: n.cw = n.label.cellWidth + 1
+  n.cw - 1
 
 proc ellipsis(): seq[string] =
   if plain: @[".", ".", "."] else: @["…"]
 
-proc shownLeaves(n: Node): int =
+proc shown(n: Node): int =
   if n.more > 0: return 0
-  if n.isDir: return n.kids.mapIt(it.shownLeaves).sum
   let dots = ellipsis().len
   let lo = if n.x0 < 0: dots else: 0
   let hi = if n.x1 > W: W - dots else: W
+  if n.isDir:
+    for c in n.kids: result += c.shown
+    if dirsOnly and n.depth > 0 and n.x0 < hi and n.x1 > lo: inc result
+    return
   var x = n.x0
   for p in (if n.parts.len > 0: n.parts else: @[n]):
     if x < hi and x + p.width > lo: inc result
     x += p.width + 2
-
-proc shownNodes(n: Node): int =
-  for c in n.kids:
-    if c.more == 0: result += max(c.parts.len, 1) + c.shownNodes
 
 proc height(n: Node): int =
   max(n.kids.mapIt(it.height).sum, 1)
 
 proc pack(n: Node, x: int) =
   n.packed = true
-  let childX = x + n.width + Gap
+  let childX = x + n.width + gap
   let limit = max(budget - childX, 12)
   var packed: seq[Node]
   var row = Node()
@@ -210,7 +223,7 @@ proc colWidths(n: Node): seq[int] = n.colWidths(0, result)
 
 proc extent(n: Node, cols: seq[int], depth = 0): int =
   if n.kids.len == 0: return n.width
-  (if dense > 0: n.width else: cols[depth]) + Gap + n.kids.mapIt(it.extent(cols, depth + 1)).max
+  (if dense > 0: n.width else: cols[depth]) + gap + n.kids.mapIt(it.extent(cols, depth + 1)).max
 
 proc closedDirs(n: Node, depth: int): seq[Node] =
   if depth > 0:
@@ -224,7 +237,7 @@ proc trim(n: Node, keep: int) =
   if n.children.len <= keep: return
   let cut = n.children[keep .. ^1]
   n.children.setLen(keep)
-  if not showHidden: n.children.add Node(more: cut.mapIt(max(it.parts.len, 1)).sum)
+  if not showCounts: n.children.add Node(more: cut.mapIt(max(it.parts.len, 1)).sum)
 
 proc bump(h: var seq[int], i, by: int) =
   if h.len <= i: h.setLen(i + 1)
@@ -247,14 +260,14 @@ proc openToFit(n: Node, rows, width: int) =
       for c in d.children: c.add(depth + 1, -1)
     d.add(depth, -1)
     d.open = open
-    d.x1 = d.x0 + Gap + d.width
+    d.x1 = d.x0 + gap + d.width
     d.add(depth, 1)
     if open:
       for c in d.children:
-        c.x0 = d.x1; c.x1 = d.x1 + Gap + c.width
+        c.x0 = d.x1; c.x1 = d.x1 + gap + c.width
         c.add(depth + 1, 1)
   proc cur(): int =
-    if dense > 0: farCnt.top else: colCnt[1 .. ^1].mapIt(it.top).filterIt(it > 0).mapIt(it + Gap).sum
+    if dense > 0: farCnt.top else: colCnt[1 .. ^1].mapIt(it.top).filterIt(it > 0).mapIt(it + gap).sum
   proc fits(d: Node, depth: int): bool =
     if not unlimited and height + d.children.len - 1 > rows: return false
     let now = cur()
@@ -263,7 +276,7 @@ proc openToFit(n: Node, rows, width: int) =
     if result: height += d.children.len - 1 else: d.toggle(depth, false)
   n.x1 = 0; n.add(0, 1)
   for c in n.children:
-    c.x0 = 0; c.x1 = Gap + c.width
+    c.x0 = 0; c.x1 = gap + c.width
     c.add(1, 1)
   for depth in 1 .. maxDepth:
     let cands = n.closedDirs(depth)
@@ -273,7 +286,7 @@ proc openToFit(n: Node, rows, width: int) =
     if depth >= colCnt.len: break
     for d in n.closedDirs(depth):
       let keep = if unlimited: d.children.len
-                 else: min(d.children.len, rows - height + ord(showHidden))
+                 else: min(d.children.len, rows - height + ord(showCounts))
       let saved = d.children
       var widest = newSeq[int](keep)
       for i in 0 ..< keep: widest[i] = max(saved[i].width, if i > 0: widest[i - 1] else: 0)
@@ -287,7 +300,19 @@ proc indent(row: seq[string]): int =
   while result < row.len and row[result] == " ": inc result
 
 proc put(x, y: int, s: string) =
+  let y = y + yOff
   if y >= 0 and y < H and x >= 0 and x < W: grid[y][x] = s
+
+type Line = enum
+  lnVert, lnHoriz, lnDownRight, lnUpRight, lnDownLeft, lnUpLeft,
+  lnVertRight, lnVertLeft, lnDownHoriz, lnUpHoriz, lnCross
+
+const
+  ThinLines: array[Line, string] = ["│", "─", "┌", "└", "┐", "┘", "├", "┤", "┬", "┴", "┼"]
+  BoldLines: array[Line, string] = ["┃", "━", "┏", "┗", "┓", "┛", "┣", "┫", "┳", "┻", "╋"]
+
+proc line(l: Line): string =
+  if bold: BoldLines[l] else: ThinLines[l]
 
 proc cells(s, code: string): seq[string] =
   var last = -1
@@ -303,9 +328,8 @@ proc cells(s, code: string): seq[string] =
     result[0] = code & result[0]
     result[last] &= ansiResetCode
 
-proc typeColor(path: string, follow: bool): string =
-  if not color: return ""
-  case fileKind(path, follow)
+proc typeColor(kind: FileKind): string =
+  case kind
   of fkDir: DirColor
   of fkPipe: PipeColor
   of fkSocket: SocketColor
@@ -313,14 +337,84 @@ proc typeColor(path: string, follow: bool): string =
   of fkExec: ExecColor
   of fkOther: ""
 
+const
+  IcoFolder = "\uF07B"
+  IcoFolderEmpty = "\uF07C"
+  IcoLock = "\uF023"
+  IcoLink = "\uF0C1"
+  IcoFile = "\uF15B"
+
+proc fileIcon(name: string, kind: FileKind): string =
+  case kind
+  of fkPipe: return "\uF0EC"
+  of fkSocket: return "\uF1E6"
+  of fkDevice: return "\uF0A0"
+  else: discard
+  let lower = name.toLowerAscii
+  case lower
+  of ".gitignore", ".gitattributes", ".gitmodules", ".gitconfig": return "\uE702"
+  of ".env", ".editorconfig": return "\uF013"
+  of "license", "licence", "copying", "license.md", "license.txt": return "\uF24E"
+  of "makefile", "cmakelists.txt", "justfile", "meson.build", "build.rs": return "\uF0AD"
+  of "dockerfile", "containerfile": return "\uF308"
+  of "cargo.lock", "package-lock.json", "flake.lock": return IcoLock
+  else: discard
+  let dot = lower.rfind('.')
+  case (if dot > 0: lower[dot + 1 .. ^1] else: "")
+  of "mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv": "\uF1C8"
+  of "mp3", "flac", "ogg", "wav", "opus", "m4a", "aac", "wma": "\uF1C7"
+  of "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp", "tiff", "avif", "heic": "\uF1C5"
+  of "txt", "log": "\uF15C"
+  of "md", "rst", "org", "adoc": "\uE73E"
+  of "pdf": "\uF1C1"
+  of "doc", "docx", "odt", "rtf": "\uF1C2"
+  of "xls", "xlsx", "ods", "csv", "tsv": "\uF1C3"
+  of "ppt", "pptx", "odp": "\uF1C4"
+  of "rs": "\uE7A8"
+  of "py": "\uE73C"
+  of "js", "mjs", "cjs", "jsx": "\uE781"
+  of "ts", "tsx": "\uE628"
+  of "c", "h": "\uE61E"
+  of "cpp", "cc", "cxx", "hpp", "hh": "\uE61D"
+  of "go": "\uE627"
+  of "lua": "\uE620"
+  of "java", "jar", "class": "\uE738"
+  of "nim", "nims", "nimble": "\uE677"
+  of "nix": "\uF313"
+  of "sh", "bash", "zsh", "fish", "ps1", "bat": "\uF120"
+  of "html", "htm": "\uF13B"
+  of "css", "scss", "sass", "less": "\uF13C"
+  of "rb", "php", "swift", "kt", "hs", "zig", "cs", "ml", "ex", "erl", "clj", "scala", "dart",
+     "pl", "r", "jl", "vim", "el", "asm", "s", "vue", "svelte": "\uF1C9"
+  of "toml", "yaml", "yml", "json", "jsonc", "ini", "conf", "cfg", "xml", "kdl", "env": "\uF013"
+  of "zip", "tar", "gz", "tgz", "xz", "zst", "bz2", "7z", "rar", "iso": "\uF1C6"
+  of "rpm", "deb", "appimage", "flatpak", "apk", "pkg": "\uF487"
+  of "ttf", "otf", "woff", "woff2": "\uF031"
+  of "db", "sqlite", "sqlite3", "sql": "\uF1C0"
+  of "lock": IcoLock
+  of "o", "so", "a", "bin", "exe", "dll", "wasm": "\uEAE8"
+  elif kind == fkExec: "\uEAE8"
+  else: IcoFile
+
+proc iconCells(glyph, code: string): seq[string] =
+  @[if color and code.len > 0: code & glyph & ansiResetCode else: glyph, " "]
+
 proc leafCells(n: Node, dir: int): seq[string] =
+  if n.more > 0: return cells(n.label, ansiStyleCode(styleDim))
   if not n.isLink:
-    return cells(n.label, if n.more > 0: ansiStyleCode(styleDim) else: n.path.typeColor(false))
+    let kind = if color or icons: fileKind(n.path, false) else: fkOther
+    let name = cells(n.name, kind.typeColor)
+    if not icons: return name
+    let icon = iconCells(fileIcon(n.name, kind), kind.typeColor)
+    return if dir > 0: icon & name else: name & icon
   let name = cells(n.name, LinkColor)
-  let target = cells(n.link, if n.broken: BadColor else: n.path.typeColor(true))
+  let target = cells(n.link, if n.broken: BadColor elif color: fileKind(n.path, true).typeColor else: "")
   let arrow = cells(if plain: (if dir > 0: "->" else: "<-") else: (if dir > 0: "→" else: "←"),
                     ansiStyleCode(styleDim))
-  if dir > 0: name & arrow & target else: target & arrow & name
+  result = if dir > 0: name & arrow & target else: target & arrow & name
+  if icons:
+    let icon = iconCells(IcoLink, LinkColor)
+    result = if dir > 0: icon & result else: result & icon
 
 proc putLabel(n: Node, dir: int) =
   var cs: seq[string]
@@ -329,7 +423,12 @@ proc putLabel(n: Node, dir: int) =
       if i > 0: cs.add [" ", " "]
       cs.add p.leafCells(dir)
   else:
-    let icon = if plain: @[] else: @[if n.denied: "🔒" elif n.children.len > 0 or n.cut: "📁" else: "📂", ""]
+    let full = n.children.len > 0 or n.cut
+    let icon = if n.bare: @[]
+               elif icons: iconCells(if n.denied: IcoLock elif full: IcoFolder else: IcoFolderEmpty,
+                                   if n.denied: BadColor else: DirColor)
+               elif plain: @[]
+               else: @[if n.denied: "🔒" elif full: "📁" else: "📂", ""]
     let name = cells(n.dirName, if plain and n.denied: BadColor else: DirColor)
     let tag = cells(n.tag(dir), NumColor)
     cs = if tag.len == 0: (if dir > 0: icon & name else: name & icon)
@@ -337,12 +436,7 @@ proc putLabel(n: Node, dir: int) =
          else: tag & @[" "] & name & icon
   let dots = ellipsis()
   var x = n.x0
-  if x + cs.len > W:
-    let keep = max(W - x - dots.len, 0)
-    if keep > 0 and cs[keep].len == 0: cs[keep - 1] = " "
-    cs = cs[0 ..< keep] & dots
-    if color: cs[^1] &= ansiResetCode
-  elif x < 0 and x + cs.len > 0:
+  if x < 0 and x + cs.len > 0 and (x + cs.len <= W or W > 2 * dots.len):
     let start = min(dots.len - x, cs.len)
     if start < cs.len and cs[start].len == 0: cs[start] = " "
     var code = ""
@@ -358,6 +452,11 @@ proc putLabel(n: Node, dir: int) =
     cs = dots[0 ..< min(dots.len, x + cs.len)] & cs[start .. ^1]
     if color: cs[^1] &= ansiResetCode
     x = 0
+  if x + cs.len > W:
+    let keep = max(W - x - dots.len, 0)
+    if keep > 0 and cs[keep].len == 0: cs[keep - 1] = " "
+    cs = cs[0 ..< keep] & dots
+    if color: cs[^1] &= ansiResetCode
   for i, c in cs: put(x + i, n.y, c)
 
 proc layout(n: Node, depth: int, cols: seq[int], top, dir, xEdge: int): int =
@@ -365,8 +464,8 @@ proc layout(n: Node, depth: int, cols: seq[int], top, dir, xEdge: int): int =
   n.x1 = if dir > 0: xEdge + n.width else: xEdge
   if n.kids.len == 0: n.y = top; result = 1
   else:
-    let edge = if dense > 0: (if dir > 0: n.x1 + Gap else: n.x0 - Gap)
-               else: xEdge + dir * (cols[depth] + Gap)
+    let edge = if dense > 0: (if dir > 0: n.x1 + gap else: n.x0 - gap)
+               else: xEdge + dir * (cols[depth] + gap)
     for c in n.kids:
       result += c.layout(depth + 1, cols, top + result, dir, edge)
     n.y = if valign > 0: n.kids[0].y elif valign < 0: n.kids[^1].y
@@ -377,29 +476,27 @@ proc draw(n: Node, dir: int) =
   let rows = n.kids.mapIt(it.y)
   let y0 = min(rows[0], n.y); let y1 = max(rows[^1], n.y)
   let cx = if dir > 0: n.kids[0].x0 - 2 else: n.kids[0].x1 + 1
-  let g = if bold: ["┃", "━", "┏", "┗", "┓", "┛", "┣", "┫", "┳", "┻", "╋"]
-          else: ["│", "─", "┌", "└", "┐", "┘", "├", "┤", "┬", "┴", "┼"]
-  let (vert, horiz, cross) = (g[0], g[1], g[10])
   let (first, last, branch, stem) =
-    if dir > 0: (g[2], g[3], g[6], g[7]) else: (g[4], g[5], g[7], g[6])
-  for y in y0 .. y1: put(cx, y, vert)
-  for y in rows: put(cx, y, branch)
-  put(cx, y0, first); put(cx, y1, last)
+    if dir > 0: (lnDownRight, lnUpRight, lnVertRight, lnVertLeft)
+    else: (lnDownLeft, lnUpLeft, lnVertLeft, lnVertRight)
+  for y in y0 .. y1: put(cx, y, line(lnVert))
+  for y in rows: put(cx, y, line(branch))
+  put(cx, y0, line(first)); put(cx, y1, line(last))
   let joins = n.y in rows
-  put(cx, n.y, if y0 == y1: horiz
-               elif n.y == y0: (if joins: g[8] elif dir > 0: g[4] else: g[2])
-               elif n.y == y1: (if joins: g[9] elif dir > 0: g[5] else: g[3])
-               elif joins: cross
-               else: stem)
+  put(cx, n.y, line(if y0 == y1: lnHoriz
+                    elif n.y == y0: (if joins: lnDownHoriz elif dir > 0: lnDownLeft else: lnDownRight)
+                    elif n.y == y1: (if joins: lnUpHoriz elif dir > 0: lnUpLeft else: lnUpRight)
+                    elif joins: lnCross
+                    else: stem))
   let (sx0, sx1) = if dir > 0: (n.x1, cx - 1) else: (cx + 1, n.x0 - 1)
-  for x in sx0 .. sx1: put(x, n.y, horiz)
+  for x in sx0 .. sx1: put(x, n.y, line(lnHoriz))
   for c in n.kids:
-    put(cx + dir, c.y, horiz)
+    put(cx + dir, c.y, line(lnHoriz))
     c.putLabel(dir)
     c.draw(dir)
 
 proc usage() =
-  echo """Usage: gree [-l | -r] [-t | -b] [-f] [-d | -dd] [-n] [-p] [-B] [-a] [-D] [-u] [-i] [-c | -C] [-H rows] [-L level] [dir]
+  echo """Usage: gree [-l | -r] [-t | -b] [-f] [-d | -dd] [-n] [-p] [-I] [-B] [-a] [-D] [-u] [-i] [-c | -C] [-H rows] [-L level] [dir]
 
 Position
   -l  root on the left, branches grow right
@@ -415,6 +512,7 @@ Display
   -n  show +N after each folder for the number of files under it that are not displayed
   -p  plain: no folder emoji, folders are told apart by color, or end with / without color
       (a folder that cannot be read is red, or ends with ! without color)
+  -I  icons: a monochrome glyph per file type instead of the folder emoji (needs a Nerd Font)
   -B  bold: thicker branch lines
   -a  include hidden entries (names starting with a dot)
   -D  folders only: no files, and -n and the info line count folders instead
@@ -427,6 +525,9 @@ Display
   -L  levels: how many folder levels deep to scan (default 8)
 
 Flags combine, e.g. -tl gives a tree-like layout from the top-left corner.
+When flags contradict (-l -r, -t -b, -c -C, -p -I, -u -H), the last one wins.
+When dir holds nothing but one folder, that folder becomes the root and dir is drawn
+under it (above it with -b).
   -h, --help  show this help"""
   quit(0)
 
@@ -434,18 +535,25 @@ proc parseArgs(): (int, string) =
   result = (0, ".")
   let args = commandLineParams()
   var i = 0
+  var dirs = 0
+  var optsDone = false
   while i < args.len:
     let a = args[i]
     inc i
-    if a == "--help": usage()
-    elif a.len > 1 and a[0] == '-':
+    if optsDone or a.len < 2 or a[0] != '-':
+      inc dirs
+      if dirs > 1: fail "unexpected argument: ", clean(a)
+      result[1] = a
+    elif a == "--": optsDone = true
+    elif a == "--help": usage()
+    else:
       for j in 1 ..< a.len:
         let ch = a[j]
         if ch in {'H', 'L'}:
           let v = if j + 1 < a.len: a[j + 1 .. ^1] else: (if i < args.len: (inc i; args[i - 1]) else: "")
           let num = try: v.parseInt except ValueError: 0
           if num < 1: fail "-", ch, " needs a number"
-          if ch == 'H': lines = num else: maxDepth = num
+          if ch == 'H': (heightArg = num; unlimited = false) else: maxDepth = num
           break
         case ch
         of 'l': result[0] = 1
@@ -453,20 +561,43 @@ proc parseArgs(): (int, string) =
         of 't': valign = 1
         of 'b': valign = -1
         of 'f': fill = true
-        of 'n': showHidden = true
-        of 'p': plain = true
+        of 'n': showCounts = true
+        of 'p': plain = true; icons = false
         of 'B': bold = true
-        of 'a': all = true
+        of 'I': icons = true; plain = false
+        of 'a': dotfiles = true
         of 'D': dirsOnly = true
-        of 'u': unlimited = true
+        of 'u': unlimited = true; heightArg = 0
         of 'i': showInfo = false
         of 'c': color = true
         of 'C': color = false
-        of 'd': inc dense; Gap = 2
+        of 'd': inc dense; gap = 2
         of 'h': usage()
         else:
           fail "unknown option -", ch
-    else: result[1] = a
+
+proc visible(path: string, cap: int): seq[(PathComponent, string)] =
+  try:
+    for kind, p in walkDir(path, checkDir = true):
+      if p.extractFilename[0] == '.' and not dotfiles: continue
+      if dirsOnly and kind in {pcFile, pcLinkToFile}: continue
+      result.add (kind, p)
+      if result.len == cap: break
+  except OSError: discard
+
+proc baseName(path: string): string =
+  result = clean(path.extractFilename)
+  if result.len == 0: result = path
+
+proc keepTail(s: string, cap: int): string =
+  if s.cellWidth <= cap: return s
+  let rs = s.toRunes
+  var i = rs.len
+  var w = ellipsis().len
+  while i > 0 and w + rs[i - 1].cellWidth <= cap:
+    dec i
+    w += rs[i].cellWidth
+  ellipsis().join & $rs[i .. ^1]
 
 proc leftCount(tree: Node, cap: int): int =
   let hs = tree.children.mapIt(it.reach(cap))
@@ -478,38 +609,47 @@ proc leftCount(tree: Node, cap: int): int =
 
 proc main() =
   let (side, root) = parseArgs()
-  var path = root.absolutePath.normalizedPath.strip(leading = false, chars = {'/'})
+  if not dirExists(root): fail "not a directory: ", clean(root)
+  var path = (if ".." in root.split('/'): root.expandFilename else: root.absolutePath.normalizedPath)
+               .strip(leading = false, chars = {'/'})
   if path.len == 0: path = "/"
-  if not dirExists(path): fail "not a directory: ", clean(root)
-  let tree = Node(name: clean(path.extractFilename), path: path, isDir: true, open: true)
-  if tree.name.len == 0: tree.name = path
-  if lines > 0: unlimited = false
   let wide = unlimited and not (stdin.isatty or stdout.isatty or stderr.isatty) and
              not existsEnv("COLUMNS")
   W = terminalWidth()
   let info = ord(showInfo)
   let th = terminalHeight()
   let termH = (if th > 0: th else: 24) - 2 - info
-  let rows = if unlimited: int.high div 2 elif lines > 0: lines - info else: termH
+  let rows = if unlimited: int.high div 2 elif heightArg > 0: heightArg - info else: termH
   if rows < 1:
-    fail if lines > 0: "-H must be at least " & $(1 + info) else: "terminal too small"
-  if showHidden: tree.loadAll else: tree.load
+    fail if heightArg > 0: "-H must be at least " & $(1 + info) else: "terminal too small"
+  var above: seq[string]
+  while rows >= 5:
+    let entries = path.visible(2)
+    if entries.len != 1 or entries[0][0] != pcDir or entries[0][1].visible(1).len == 0: break
+    above.add path.baseName
+    path = entries[0][1]
+  let parent = if above.len == 0: nil
+               else: Node(name: above.join("/").replace("//", "/"),
+                          isDir: true, cut: true, depth: -1)
+  let tree = Node(name: path.baseName, path: path, isDir: true, open: true)
+  if showCounts: tree.loadAll else: tree.load
   if tree.denied: fail "permission denied: ", clean(root)
 
+  let mid = if side == 0: tree.leftCount(max(rows div 4, 1)) else: 0
+  var rootLen = -1
   proc sideOf(kids: seq[Node]): Node =
     Node(name: tree.name, isDir: true, open: true, children: kids)
-  let mid = if side == 0: tree.leftCount(max(rows div 4, 1)) else: 0
   var sides: seq[(Node, int)]
-  var rootLen = -1
   while tree.width > rootLen:
     rootLen = tree.width
     budget = if side == 0: W div 2 - rootLen div 2 - 2 else: W - rootLen - 2
     sides = if side == 0: @[(sideOf(tree.children[mid .. ^1]), 1), (sideOf(tree.children[0 ..< mid]), -1)]
             else: @[(sideOf(tree.children), side)]
     for (s, _) in sides:
-      if dense > 1: s.pack(-rootLen)
-      if s.children.len > rows: s.trim(rows - 1 + ord(showHidden))
-    rootHidden = tree.total - ord(dirsOnly) - sides.mapIt(it[0].children.mapIt(it.total).sum).sum
+      if dense > 1: s.pack(-s.width)
+      if s.children.len > rows: s.trim(rows - 1 + ord(showCounts))
+    rootUncounted = tree.total - ord(dirsOnly) - sides.mapIt(it[0].children.mapIt(it.total).sum).sum
+  rootLen = tree.width
   for (s, _) in sides: s.openToFit(rows, if wide: int.high div 4 else: budget)
   if wide:
     let need = sides.mapIt(it[0].extent(it[0].colWidths)).max
@@ -517,8 +657,8 @@ proc main() =
   let rootX0 = if side == 0: W div 2 - rootLen div 2
                elif side > 0: 0 else: W - rootLen
   let tall = sides.mapIt(it[0].height).max
+  # -f always fills the terminal height, also with -H. Cool feature, not a bug: do not "fix" it.
   H = if fill and not unlimited: max(termH, tall) else: rows - (rows - tall) div 2 * 2
-  grid = newSeqWith(H, newSeqWith(W, " "))
   for (s, dir) in sides:
     let top = if valign > 0: 0 elif valign < 0: H - s.height else: (H - s.height) div 2
     discard s.layout(0, s.colWidths, top, dir, if dir > 0: rootX0 else: rootX0 + rootLen)
@@ -529,19 +669,42 @@ proc main() =
     let hi = full.mapIt(it.kids[^1].y).min
     ry = (H - tall) div 2 + (tall - 1) div 2
     if lo <= hi: ry = ry.clamp(lo, hi)
+  let up = if valign < 0: -1 else: 1
+  if parent != nil:
+    if up < 0:
+      yOff = max(2 - ry, 0)
+      H += yOff
+    else: H = max(H, ry + 3)
+  grid = newSeqWith(H, newSeqWith(W, " "))
   for (s, dir) in sides:
     s.y = ry
     s.draw(dir)
-  tree.x0 = sides[^1][0].x0; tree.y = ry
+  tree.x0 = rootX0; tree.y = ry
   tree.putLabel(sides[^1][1])
+  if parent != nil:
+    # The tree is laid out as if there were no parent; its label then takes the free cells near the root.
+    let lx = rootX0 + rootLen div 2
+    parent.y = ry + 2 * up
+    proc free(x: int): bool = grid[parent.y + yOff][x] == " "
+    var (lo, hi) = (lx, lx)
+    while lo > 0 and free(lo - 1): dec lo
+    while hi < W - 1 and free(hi + 1): inc hi
+    if hi - lo + 1 >= parent.width + 2:
+      if lo > 0: inc lo
+      if hi < W - 1: dec hi
+    if parent.width > hi - lo + 1: parent.bare = true
+    parent.name = parent.name.keepTail(max(hi - lo + 1 - (parent.width - parent.name.cellWidth), 2))
+    parent.x0 = clamp(lx - parent.width div 2, lo, max(hi - parent.width + 1, lo))
+    put(lx, ry + up, line(lnVert))
+    parent.putLabel(sides[^1][1])
 
   let used = if fill: @[0, H - 1] else: toSeq(0 ..< H).filterIt(grid[it].anyIt(it != " "))
   if used.len > 0:
     let cut = if wide: toSeq(used[0] .. used[^1]).mapIt(grid[it].indent).min else: 0
-    for y in used[0] .. used[^1]: echo grid[y][cut .. ^1].join("").strip(leading = false)
+    for y in used[0] .. used[^1]: echo grid[y][cut .. ^1].join("").strip(leading = false, chars = {' '})
   if showInfo:
-    let shown = sides.mapIt(if dirsOnly: it[0].shownNodes else: it[0].shownLeaves).sum
+    let shown = sides.mapIt(it[0].shown).sum
     let (dim, reset) = if color: (ansiStyleCode(styleDim), ansiResetCode) else: ("", "")
-    echo dim, shown, " of ", seen, (if pending > 0: "+" else: ""), (if dirsOnly: " folders shown" else: " files shown"), reset
+    echo dim, shown, " of ", seen, (if pending > 0 or partial: "+" else: ""), (if dirsOnly: " folders shown" else: " files shown"), reset
 
 main()
